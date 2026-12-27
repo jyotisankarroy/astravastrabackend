@@ -46,5 +46,7 @@ public interface CategoryRepository extends JpaRepository<Category, Long> {
 			+ "WHERE c.is_active = 1 AND p.status = 'ACTIVE' AND p.parent_id IS NULL "
 			+ "GROUP BY c.id, c.name ORDER BY popularity_score DESC LIMIT 12", nativeQuery = true)
 	List<Map<String, Object>> findTopCategories();
+
+	List<Category> findByNameContainingIgnoreCaseOrMenuNameContainingIgnoreCase(String token, String token2);
 	
 }
