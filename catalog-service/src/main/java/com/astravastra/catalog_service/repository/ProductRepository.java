@@ -14,6 +14,29 @@ import com.astravastra.catalog_service.entity.Product;
 
 @Repository
 public interface ProductRepository extends JpaRepository<Product, Long>, JpaSpecificationExecutor<Product> {
+	
+	@Query("SELECT b.id, b.name, COUNT(p.id) FROM Product p JOIN p.brand b "
+			+ "WHERE p.id IN :productIds GROUP BY b.id, b.name")
+	List<Object[]> countBrandsByProductIds(@Param("productIds") List<Long> productIds);
+
+	@Query("SELECT p.categoryId, COUNT(p.id) FROM Product p "
+			+ "WHERE p.id IN :productIds AND p.categoryId IS NOT NULL GROUP BY p.categoryId")
+	List<Object[]> countCategoriesByProductIds(@Param("productIds") List<Long> productIds);
+
+	@Query("SELECT p.colour, COUNT(p.id) FROM Product p "
+			+ "WHERE p.id IN :productIds AND p.colour IS NOT NULL AND p.colour <> '' GROUP BY p.colour")
+	List<Object[]> countColoursByProductIds(@Param("productIds") List<Long> productIds);
+
+	@Query("SELECT DISTINCT LOWER(p.gender) FROM Product p "
+			+ "WHERE p.id IN :productIds AND p.gender IS NOT NULL AND p.gender <> ''")
+	List<String> findDistinctGendersByProductIds(@Param("productIds") List<Long> productIds);
+
+	@Query("SELECT DISTINCT v.size FROM ProductVariant v "
+			+ "WHERE v.product.id IN :productIds AND v.active = true AND v.size IS NOT NULL AND v.size <> ''")
+	List<String> findDistinctSizesByProductIds(@Param("productIds") List<Long> productIds);
+
+	@Query("SELECT MAX(v.price) FROM ProductVariant v " + "WHERE v.product.id IN :productIds AND v.active = true")
+	Double findMaxPriceByProductIds(@Param("productIds") List<Long> productIds);
 
 	@Query("""
 		    SELECT p

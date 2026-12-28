@@ -66,8 +66,15 @@ public class ProductController {
 			@PathVariable int offset, @RequestBody(required = false) ProductFilterRequest filterRequest,
 			@RequestHeader(value = "Authorization", required = false) String authHeader) {
 
+		String userEmail = null;
+
+		if (authHeader != null && authHeader.startsWith("Bearer ")) {
+			String token = authHeader.substring(7);
+			userEmail = jwtUtil.extractEmail(token);
+		}
+
 		ProductListingResponse response = productSearchService.searchProducts(query, limit, offset, filterRequest,
-				authHeader);
+				userEmail);
 
 		return ResponseEntity.ok(response);
 	}

@@ -3,6 +3,8 @@ package com.astravastra.catalog_service.entity;
 import java.time.LocalDateTime;
 import java.util.List;
 
+import org.hibernate.annotations.BatchSize;
+
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.FetchType;
@@ -12,10 +14,14 @@ import jakarta.persistence.ManyToOne;
 import jakarta.persistence.OneToMany;
 import jakarta.persistence.Table;
 import lombok.Data;
+import lombok.EqualsAndHashCode;
+import lombok.ToString;
 
 @Entity
 @Table(name = "products")
 @Data
+@EqualsAndHashCode(of = "id")
+@ToString(exclude = {"images", "variants", "reviews", "brand"})
 public class Product {
 	
 	@Id
@@ -59,12 +65,15 @@ public class Product {
 	private Long parentId;
 	
 	@OneToMany(mappedBy = "product", fetch = FetchType.LAZY)
+	@BatchSize(size = 50)
     private List<ProductImage> images;
 
 	@OneToMany(mappedBy = "product", fetch = FetchType.LAZY)
+	@BatchSize(size = 50)
 	private List<ProductVariant> variants;
 	
 	@OneToMany(mappedBy = "product", fetch = FetchType.LAZY)
+	@BatchSize(size = 50)
     private List<ProductReview> reviews;
 	
 	@ManyToOne(fetch = FetchType.LAZY)

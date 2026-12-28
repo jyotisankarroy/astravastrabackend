@@ -3,10 +3,8 @@ package com.astravastra.catalog_service.service;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -26,7 +24,6 @@ import com.astravastra.catalog_service.dto.ProductFilterRequest;
 import com.astravastra.catalog_service.dto.ProductListingResponse;
 import com.astravastra.catalog_service.dto.ProductMetadata;
 import com.astravastra.catalog_service.dto.ProductResponse;
-import com.astravastra.catalog_service.entity.Brand;
 import com.astravastra.catalog_service.entity.Category;
 import com.astravastra.catalog_service.entity.Gender;
 import com.astravastra.catalog_service.entity.Product;
@@ -39,32 +36,39 @@ import com.astravastra.catalog_service.repository.GenderRepository;
 import com.astravastra.catalog_service.repository.ProductRepository;
 import com.astravastra.catalog_service.repository.UserRepository;
 import com.astravastra.catalog_service.repository.WishlistRepository;
-import com.astravastra.catalog_service.util.JwtUtil;
+
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
+import jakarta.persistence.criteria.CriteriaBuilder;
+import jakarta.persistence.criteria.CriteriaQuery;
+import jakarta.persistence.criteria.Predicate;
+import jakarta.persistence.criteria.Root;
+import jakarta.persistence.criteria.Subquery;
 
 @Service
 public class ProductSearchService {
+
+	@PersistenceContext
+	private EntityManager entityManager;
 
 	private final ProductRepository productRepository;
 	private final CategoryRepository categoryRepository;
 	private final GenderRepository genderRepository;
 	private final UserRepository userRepository;
 	private final WishlistRepository wishlistRepository;
-	private final JwtUtil jwtUtil;
 
 	public ProductSearchService(ProductRepository productRepository, CategoryRepository categoryRepository,
-			GenderRepository genderRepository, UserRepository userRepository, WishlistRepository wishlistRepository,
-			JwtUtil jwtUtil) {
+			GenderRepository genderRepository, UserRepository userRepository, WishlistRepository wishlistRepository) {
 		this.productRepository = productRepository;
 		this.categoryRepository = categoryRepository;
 		this.genderRepository = genderRepository;
 		this.userRepository = userRepository;
 		this.wishlistRepository = wishlistRepository;
-		this.jwtUtil = jwtUtil;
 	}
 
 	@Transactional(readOnly = true)
 	public ProductListingResponse searchProducts(String query, int limit, int offset,
-			ProductFilterRequest filterRequest, String authHeader) {
+			ProductFilterRequest filterRequest, String userEmail) {
 
 		if (filterRequest == null) {
 			filterRequest = new ProductFilterRequest();
@@ -77,7 +81,6 @@ public class ProductSearchService {
 			return buildEmptyResponse("");
 		}
 
-		// Handle '+' in path variables (Spring decodes %20 in path segments, not '+')
 		String cleanedQuery = query.replace("+", " ").trim();
 		if (cleanedQuery.isEmpty()) {
 			return buildEmptyResponse("");
@@ -85,130 +88,207 @@ public class ProductSearchService {
 
 		List<String> tokens = Arrays.asList(cleanedQuery.split("\\s+"));
 
-		// 1. Resolve matching category IDs for each search token
-		Map<String, List<Long>> tokenCategoryIdsMap = new HashMap<>();
-		for (String token : tokens) {
-			List<Category> matchedCategories = categoryRepository
-					.findByNameContainingIgnoreCaseOrMenuNameContainingIgnoreCase(token, token);
-			List<Long> catIds = new ArrayList<>();
-			for (Category cat : matchedCategories) {
-				catIds.add(cat.getId());
-			}
-			tokenCategoryIdsMap.put(token, catIds);
-		}
+		// 1. Load all categories once into memory (0 extra DB queries for URLs &
+		// breadcrumbs)
+		Map<Long, Category> categoryMap = loadCategoryMap();
 
-		// 2. Fetch keyword-only matches to build sidebar filters
+		// 2. Resolve matching category IDs per search token in memory
+		Map<String, List<Long>> tokenCategoryIdsMap = resolveTokenCategoryIds(tokens, categoryMap);
+
+		// 3. Fetch ONLY matching Product IDs for keyword search (1 lightweight query)
 		Specification<Product> keywordSpec = ProductSearchSpecification.buildSearchSpec(tokens, tokenCategoryIdsMap,
 				null);
-		List<Product> keywordMatchedProducts = productRepository.findAll(keywordSpec);
+		List<Long> keywordProductIds = findMatchingProductIds(keywordSpec);
 
-		// 3. Fetch filtered products (reuse keyword matches when no filters are active)
-		List<Product> filteredProducts;
-		if (hasActiveFilters(filterRequest)) {
-			Specification<Product> filteredSpec = ProductSearchSpecification.buildSearchSpec(tokens,
-					tokenCategoryIdsMap, filterRequest);
-			filteredProducts = productRepository.findAll(filteredSpec);
-		} else {
-			filteredProducts = keywordMatchedProducts;
+		if (keywordProductIds.isEmpty()) {
+			return buildEmptyResponse(cleanedQuery);
 		}
 
-		// 4. Resolve logged-in user once from Authorization header
-//		Long userId = extractUserIdFromAuthHeader(authHeader);
-
-		Long userId = 0l;
-
-		// 5. Convert filtered products to ProductResponse
-		List<ProductResponse> allProductResponses = new ArrayList<>();
-		for (Product product : filteredProducts) {
-			ProductResponse item = convertToProductResponse(product, filterRequest.getSizes(),
-					filterRequest.getMinPrice(), filterRequest.getMaxPrice(), userId);
-			allProductResponses.add(item);
-		}
-
-		// 6. Apply sorting (default: whats_new)
+		// 4. Determine active spec, total count, and fetch ONLY the current page
+		// (limit/offset in SQL)
 		String sort = filterRequest.getSort();
 		if (sort == null || sort.isBlank()) {
 			sort = "whats_new";
 		}
-		sortProducts(allProductResponses, sort);
 
-		// 7. Apply limit & offset pagination
-		long totalItems = allProductResponses.size();
-		List<ProductResponse> pagedProducts = new ArrayList<>();
-		if (safeOffset < allProductResponses.size()) {
-			int toIndex = Math.min(safeOffset + safeLimit, allProductResponses.size());
-			for (int i = safeOffset; i < toIndex; i++) {
-				pagedProducts.add(allProductResponses.get(i));
+		boolean filtersActive = hasActiveFilters(filterRequest);
+		Specification<Product> activeSpec = filtersActive
+				? ProductSearchSpecification.buildSearchSpec(tokens, tokenCategoryIdsMap, filterRequest)
+				: keywordSpec;
+
+		long totalItems = filtersActive ? countMatchingProducts(activeSpec) : keywordProductIds.size();
+
+		List<Product> pagedProducts = totalItems > safeOffset
+				? findPagedProducts(activeSpec, sort, safeOffset, safeLimit)
+				: new ArrayList<>();
+
+		// 5. Resolve user once & batch-check wishlist for ONLY the paged products (2
+		// queries total)
+		Long userId = null;
+		Set<Long> wishlistedProductIds = new HashSet<>();
+
+		if (userEmail != null && !userEmail.isBlank()) {
+			Users user = userRepository.findUserByEmail(userEmail);
+			if (user != null) {
+				userId = user.getId();
+
+				if (!pagedProducts.isEmpty()) {
+					List<Long> pageProductIds = new ArrayList<>();
+					for (Product product : pagedProducts) {
+						pageProductIds.add(product.getId());
+					}
+
+					List<Long> foundIds = wishlistRepository.findWishlistedProductIds(userId, pageProductIds);
+					if (foundIds != null) {
+						wishlistedProductIds.addAll(foundIds);
+					}
+				}
 			}
 		}
 
-		// 8. Metadata
-		ProductMetadata metadata = new ProductMetadata();
-		metadata.setTotalItems(totalItems);
-		metadata.setBreadcrumb(buildSearchBreadcrumb(cleanedQuery));
+		// 6. Convert ONLY the paged products to ProductResponse
+		List<ProductResponse> productResponses = new ArrayList<>();
+		for (Product product : pagedProducts) {
+			ProductResponse item = convertToProductResponse(product, filterRequest.getSizes(),
+					filterRequest.getMinPrice(), filterRequest.getMaxPrice(), userId != null,
+					wishlistedProductIds.contains(product.getId()), categoryMap);
+			productResponses.add(item);
+		}
 
-		// 9. Filters (built from keywordMatchedProducts so unchecked options remain
-		// visible)
+		// 7. Build Sidebar Filters via 6 fast SQL aggregate queries
 		ProcuctFilters filters = new ProcuctFilters();
-		filters.setGender(getGenderFilters(keywordMatchedProducts, filterRequest));
-		filters.setCategories(getCategoryFilters(keywordMatchedProducts, filterRequest));
-		filters.setBrands(getBrandFilters(keywordMatchedProducts, filterRequest));
-		filters.setColors(getColorFilters(keywordMatchedProducts, filterRequest));
-		filters.setSizes(getSizeFilters(keywordMatchedProducts, filterRequest));
+		filters.setGender(getGenderFilters(keywordProductIds, filterRequest));
+		filters.setCategories(getCategoryFilters(keywordProductIds, filterRequest, categoryMap));
+		filters.setBrands(getBrandFilters(keywordProductIds, filterRequest));
+		filters.setColors(getColorFilters(keywordProductIds, filterRequest));
+		filters.setSizes(getSizeFilters(keywordProductIds, filterRequest));
 
-		PriceFilter priceFilter = getPriceFilters(keywordMatchedProducts, filterRequest);
+		PriceFilter priceFilter = getPriceFilters(keywordProductIds, filterRequest);
 		filters.setMinPrice(priceFilter.getMinPrice());
 		filters.setMaxPrice(priceFilter.getMaxPrice());
 
 		filters.setDiscountRanges(getDiscountRanges(filterRequest));
 
-		// 10. Final Response
+		// 8. Build Metadata & Breadcrumbs using in-memory categoryMap
+		ProductMetadata metadata = new ProductMetadata();
+		metadata.setTotalItems(totalItems);
+		metadata.setBreadcrumb(buildSearchBreadcrumb(cleanedQuery, pagedProducts, filterRequest, categoryMap));
+
+		// 9. Final Response
 		ProductListingResponse response = new ProductListingResponse();
 		response.setMetadata(metadata);
 		response.setFilters(filters);
-		response.setData(pagedProducts);
+		response.setData(productResponses);
 		response.setStatus(true);
 
 		return response;
 	}
 
-//	private Long extractUserIdFromAuthHeader(String authHeader) {
-//		if (authHeader == null || !authHeader.startsWith("Bearer ")) {
-//			return null;
-//		}
-//		try {
-//			String token = authHeader.substring(7).trim();
-//			if (token.isEmpty()) {
-//				return null;
-//			}
-//			// Adjust method name to match your JWT utility (e.g. extractEmail /
-//			// extractUsername)
-//			String userEmail = jwtUtil.extractUsername(token);
-//			if (userEmail == null || userEmail.isBlank()) {
-//				return null;
-//			}
-//			Users user = userRepository.findUserByEmail(userEmail);
-//			return user != null ? user.getId() : null;
-//		} catch (Exception ex) {
-//			// Invalid or expired token should not block public product search
-//			return null;
-//		}
-//	}
+	// -------------------------------------------------------------------------
+	// SQL Criteria Helpers (ID-only, Count, and DB-level Paged + Sorted Fetch)
+	// -------------------------------------------------------------------------
 
-	private List<GenderFilter> getGenderFilters(List<Product> products, ProductFilterRequest filterRequest) {
-		Set<String> presentGenders = new HashSet<>();
-		for (Product product : products) {
-			if (product.getGender() != null && !product.getGender().isBlank()) {
-				presentGenders.add(product.getGender().toLowerCase());
-			}
+	private List<Long> findMatchingProductIds(Specification<Product> spec) {
+		CriteriaBuilder cb = entityManager.getCriteriaBuilder();
+		CriteriaQuery<Long> cq = cb.createQuery(Long.class);
+		Root<Product> root = cq.from(Product.class);
+
+		cq.select(root.get("id"));
+		Predicate predicate = spec.toPredicate(root, cq, cb);
+		if (predicate != null) {
+			cq.where(predicate);
 		}
+
+		return entityManager.createQuery(cq).getResultList();
+	}
+
+	private long countMatchingProducts(Specification<Product> spec) {
+		CriteriaBuilder cb = entityManager.getCriteriaBuilder();
+		CriteriaQuery<Long> cq = cb.createQuery(Long.class);
+		Root<Product> root = cq.from(Product.class);
+
+		cq.select(cb.count(root));
+		Predicate predicate = spec.toPredicate(root, cq, cb);
+		if (predicate != null) {
+			cq.where(predicate);
+		}
+
+		Long count = entityManager.createQuery(cq).getSingleResult();
+		return count != null ? count : 0L;
+	}
+
+	private List<Product> findPagedProducts(Specification<Product> spec, String sortParam, int offset, int limit) {
+		CriteriaBuilder cb = entityManager.getCriteriaBuilder();
+		CriteriaQuery<Product> cq = cb.createQuery(Product.class);
+		Root<Product> root = cq.from(Product.class);
+
+		Predicate predicate = spec.toPredicate(root, cq, cb);
+		if (predicate != null) {
+			cq.where(predicate);
+		}
+
+		switch (sortParam.toLowerCase()) {
+		case "discount":
+			cq.orderBy(cb.desc(root.get("discountPercentage")), cb.desc(root.get("id")));
+			break;
+		case "price_asc":
+			cq.orderBy(cb.asc(buildMinPriceSubquery(cb, cq, root)), cb.desc(root.get("id")));
+			break;
+		case "price_desc":
+			cq.orderBy(cb.desc(buildMinPriceSubquery(cb, cq, root)), cb.desc(root.get("id")));
+			break;
+		case "rating":
+			cq.orderBy(cb.desc(buildAvgRatingSubquery(cb, cq, root)), cb.desc(root.get("id")));
+			break;
+		case "popularity":
+			cq.orderBy(cb.desc(buildReviewCountSubquery(cb, cq, root)), cb.desc(root.get("id")));
+			break;
+		default: // whats_new
+			cq.orderBy(cb.desc(root.get("addedDate")), cb.desc(root.get("id")));
+			break;
+		}
+
+		return entityManager.createQuery(cq).setFirstResult(offset).setMaxResults(limit).getResultList();
+	}
+
+	private Subquery<Double> buildMinPriceSubquery(CriteriaBuilder cb, CriteriaQuery<?> cq, Root<Product> root) {
+		Subquery<Double> sq = cq.subquery(Double.class);
+		Root<ProductVariant> vRoot = sq.from(ProductVariant.class);
+		sq.select(cb.min(vRoot.get("offerPrice"))).where(cb.equal(vRoot.get("product"), root),
+				cb.isTrue(vRoot.get("active")));
+		return sq;
+	}
+
+	private Subquery<Double> buildAvgRatingSubquery(CriteriaBuilder cb, CriteriaQuery<?> cq, Root<Product> root) {
+		Subquery<Double> sq = cq.subquery(Double.class);
+		Root<ProductReview> rRoot = sq.from(ProductReview.class);
+		sq.select(cb.avg(rRoot.get("rating"))).where(cb.equal(rRoot.get("product"), root),
+				cb.isTrue(rRoot.get("isApproved")));
+		return sq;
+	}
+
+	private Subquery<Long> buildReviewCountSubquery(CriteriaBuilder cb, CriteriaQuery<?> cq, Root<Product> root) {
+		Subquery<Long> sq = cq.subquery(Long.class);
+		Root<ProductReview> rRoot = sq.from(ProductReview.class);
+		sq.select(cb.count(rRoot.get("id"))).where(cb.equal(rRoot.get("product"), root),
+				cb.isTrue(rRoot.get("isApproved")));
+		return sq;
+	}
+
+	// -------------------------------------------------------------------------
+	// Aggregate Filter Builders (SQL GROUP BY instead of entity loops)
+	// -------------------------------------------------------------------------
+
+	private List<GenderFilter> getGenderFilters(List<Long> productIds, ProductFilterRequest filterRequest) {
+		List<String> presentGenders = productRepository.findDistinctGendersByProductIds(productIds);
+		Set<String> genderSet = new HashSet<>(presentGenders);
 
 		List<Gender> allGenders = genderRepository.findAllGender();
 		String selectedGender = filterRequest.getGender();
 		List<GenderFilter> filters = new ArrayList<>();
 
 		for (Gender g : allGenders) {
-			if (g.getName() != null && presentGenders.contains(g.getName().toLowerCase())) {
+			if (g.getName() != null && genderSet.contains(g.getName().toLowerCase())) {
 				GenderFilter filter = new GenderFilter();
 				filter.setId(g.getId());
 				filter.setName(g.getName());
@@ -216,25 +296,25 @@ public class ProductSearchService {
 				filters.add(filter);
 			}
 		}
-
 		return filters;
 	}
 
-	private List<CategoryFilter> getCategoryFilters(List<Product> products, ProductFilterRequest request) {
-		Map<Long, Long> categoryCountMap = new LinkedHashMap<>();
-		for (Product product : products) {
-			Long catId = product.getCategoryId();
-			if (catId != null) {
-				Long existing = categoryCountMap.get(catId);
-				categoryCountMap.put(catId, existing == null ? 1L : existing + 1L);
-			}
-		}
+	private List<CategoryFilter> getCategoryFilters(List<Long> productIds, ProductFilterRequest request,
+			Map<Long, Category> categoryMap) {
 
-		List<Category> categories = categoryRepository.findAllById(categoryCountMap.keySet());
+		List<Object[]> rows = productRepository.countCategoriesByProductIds(productIds);
 		List<Long> selectedCategoryIds = request.getCategoryIds();
 		List<CategoryFilter> filters = new ArrayList<>();
 
-		for (Category category : categories) {
+		for (Object[] row : rows) {
+			Long catId = ((Number) row[0]).longValue();
+			Long count = ((Number) row[1]).longValue();
+
+			Category category = categoryMap.get(catId);
+			if (category == null) {
+				continue;
+			}
+
 			CategoryFilter filter = new CategoryFilter();
 			filter.setId(category.getId());
 			String displayName = (category.getMenuName() != null && !category.getMenuName().isBlank())
@@ -242,113 +322,76 @@ public class ProductSearchService {
 					: category.getName();
 			filter.setName(displayName);
 			filter.setChecked(selectedCategoryIds != null && selectedCategoryIds.contains(category.getId()));
-			filter.setCount(categoryCountMap.getOrDefault(category.getId(), 0L));
+			filter.setCount(count);
 			filters.add(filter);
 		}
-
 		return filters;
 	}
 
-	private List<CategoryFilter> getBrandFilters(List<Product> products, ProductFilterRequest request) {
-		Map<Long, Brand> brandMap = new LinkedHashMap<>();
-		Map<Long, Long> brandCountMap = new HashMap<>();
-
-		for (Product product : products) {
-			Brand brand = product.getBrand();
-			if (brand != null && brand.getId() != null) {
-				brandMap.putIfAbsent(brand.getId(), brand);
-				Long existing = brandCountMap.get(brand.getId());
-				brandCountMap.put(brand.getId(), existing == null ? 1L : existing + 1L);
-			}
-		}
-
+	private List<CategoryFilter> getBrandFilters(List<Long> productIds, ProductFilterRequest request) {
+		List<Object[]> rows = productRepository.countBrandsByProductIds(productIds);
 		List<String> selectedBrands = request.getBrands();
 		List<CategoryFilter> filters = new ArrayList<>();
 
-		for (Brand brand : brandMap.values()) {
+		for (Object[] row : rows) {
+			// Brand.id is Integer; convert to Long if CategoryFilter.id is Long (or use
+			// intValue() if Integer)
+			Long brandId = ((Number) row[0]).longValue();
+			String brandName = (String) row[1];
+			Long count = ((Number) row[2]).longValue();
+
 			CategoryFilter filter = new CategoryFilter();
-			filter.setId(brand.getId());
-			filter.setName(brand.getName());
-			filter.setChecked(selectedBrands != null && selectedBrands.contains(brand.getName()));
-			filter.setCount(brandCountMap.getOrDefault(brand.getId(), 0L));
+			filter.setId(brandId);
+			filter.setName(brandName);
+			filter.setChecked(selectedBrands != null && selectedBrands.contains(brandName));
+			filter.setCount(count);
 			filters.add(filter);
 		}
-
 		return filters;
 	}
 
-	private List<FilterOption> getColorFilters(List<Product> products, ProductFilterRequest request) {
-		Map<String, Long> colorCountMap = new LinkedHashMap<>();
-
-		for (Product product : products) {
-			String colour = product.getColour();
-			if (colour != null && !colour.isBlank()) {
-				Long existing = colorCountMap.get(colour);
-				colorCountMap.put(colour, existing == null ? 1L : existing + 1L);
-			}
-		}
-
+	private List<FilterOption> getColorFilters(List<Long> productIds, ProductFilterRequest request) {
+		List<Object[]> rows = productRepository.countColoursByProductIds(productIds);
 		List<String> selectedColors = request.getColors();
 		List<FilterOption> filters = new ArrayList<>();
 
-		for (Map.Entry<String, Long> entry : colorCountMap.entrySet()) {
+		for (Object[] row : rows) {
+			String colour = (String) row[0];
+			Long count = ((Number) row[1]).longValue();
+
 			FilterOption filter = new FilterOption();
-			filter.setName(entry.getKey());
-			filter.setChecked(selectedColors != null && selectedColors.contains(entry.getKey()));
-			filter.setCount(entry.getValue());
+			filter.setName(colour);
+			filter.setChecked(selectedColors != null && selectedColors.contains(colour));
+			filter.setCount(count);
 			filters.add(filter);
 		}
-
 		return filters;
 	}
 
-	private List<FilterOption> getSizeFilters(List<Product> products, ProductFilterRequest request) {
-		Set<String> uniqueSizes = new LinkedHashSet<>();
-
-		for (Product product : products) {
-			if (product.getVariants() != null) {
-				for (ProductVariant variant : product.getVariants()) {
-					if (variant.getSize() != null && !variant.getSize().isBlank()) {
-						uniqueSizes.add(variant.getSize());
-					}
-				}
-			}
-		}
-
+	private List<FilterOption> getSizeFilters(List<Long> productIds, ProductFilterRequest request) {
+		List<String> sizes = productRepository.findDistinctSizesByProductIds(productIds);
 		List<String> selectedSizes = request.getSizes();
 		List<FilterOption> filters = new ArrayList<>();
 
-		for (String size : uniqueSizes) {
+		for (String size : sizes) {
 			FilterOption filter = new FilterOption();
 			filter.setName(size);
 			filter.setChecked(selectedSizes != null && selectedSizes.contains(size));
 			filters.add(filter);
 		}
-
 		return filters;
 	}
 
-	private PriceFilter getPriceFilters(List<Product> products, ProductFilterRequest request) {
+	private PriceFilter getPriceFilters(List<Long> productIds, ProductFilterRequest request) {
 		PriceFilter filter = new PriceFilter();
-
 		if (request.getMinPrice() == null && request.getMaxPrice() == null) {
-			Double maxPrice = 0.0;
-			for (Product product : products) {
-				if (product.getVariants() != null) {
-					for (ProductVariant variant : product.getVariants()) {
-						if (variant.getPrice() != null && variant.getPrice() > maxPrice) {
-							maxPrice = variant.getPrice();
-						}
-					}
-				}
-			}
-			filter.setMinPrice(products.isEmpty() ? 0.0 : 100.0);
-			filter.setMaxPrice(maxPrice);
+			Double maxPrice = productRepository.findMaxPriceByProductIds(productIds);
+			filter.setMinPrice(100.0);
+			filter.setMaxPrice(maxPrice != null ? maxPrice : 0.0);
 		} else {
 			filter.setMinPrice(request.getMinPrice());
 			filter.setMaxPrice(request.getMaxPrice());
 		}
-
 		return filter;
 	}
 
@@ -362,11 +405,43 @@ public class ProductSearchService {
 			filter.setChecked(selectedDiscount != null && selectedDiscount == discount);
 			ranges.add(filter);
 		}
-
 		return ranges;
 	}
 
-	private List<BreadcrumbResponse> buildSearchBreadcrumb(String query) {
+	// -------------------------------------------------------------------------
+	// Category Map, Breadcrumbs & Product Mapping (Zero Extra DB Calls)
+	// -------------------------------------------------------------------------
+
+	private Map<Long, Category> loadCategoryMap() {
+		List<Category> allCategories = categoryRepository.findAll();
+		Map<Long, Category> categoryMap = new HashMap<>();
+		for (Category cat : allCategories) {
+			categoryMap.put(cat.getId(), cat);
+		}
+		return categoryMap;
+	}
+
+	private Map<String, List<Long>> resolveTokenCategoryIds(List<String> tokens, Map<Long, Category> categoryMap) {
+
+		Map<String, List<Long>> result = new HashMap<>();
+		for (String token : tokens) {
+			String lowerToken = token.toLowerCase();
+			List<Long> matchedIds = new ArrayList<>();
+			for (Category cat : categoryMap.values()) {
+				boolean nameMatch = cat.getName() != null && cat.getName().toLowerCase().contains(lowerToken);
+				boolean menuMatch = cat.getMenuName() != null && cat.getMenuName().toLowerCase().contains(lowerToken);
+				if (nameMatch || menuMatch) {
+					matchedIds.add(cat.getId());
+				}
+			}
+			result.put(token, matchedIds);
+		}
+		return result;
+	}
+
+	private List<BreadcrumbResponse> buildSearchBreadcrumb(String query, List<Product> pagedProducts,
+			ProductFilterRequest filterRequest, Map<Long, Category> categoryMap) {
+
 		List<BreadcrumbResponse> breadcrumbs = new ArrayList<>();
 
 		BreadcrumbResponse home = new BreadcrumbResponse();
@@ -375,24 +450,100 @@ public class ProductSearchService {
 		home.setSlug("/");
 		breadcrumbs.add(home);
 
+		List<Category> hierarchy = resolveSearchCategoryHierarchy(pagedProducts, filterRequest, categoryMap);
+
+		for (Category category : hierarchy) {
+			BreadcrumbResponse breadcrumb = new BreadcrumbResponse();
+			breadcrumb.setId(category.getId());
+			breadcrumb.setName(category.getName());
+			breadcrumb.setSlug(category.getSlug());
+			breadcrumbs.add(breadcrumb);
+		}
+
 		if (query != null && !query.isBlank()) {
-			BreadcrumbResponse searchCrumb = new BreadcrumbResponse();
-			searchCrumb.setId(null);
-			searchCrumb.setName("Search: " + query);
-			searchCrumb.setSlug("/search/" + slugify(query));
-			breadcrumbs.add(searchCrumb);
+			boolean matchesLastCategory = false;
+			if (!hierarchy.isEmpty()) {
+				Category lastCategory = hierarchy.get(hierarchy.size() - 1);
+				if (lastCategory.getName() != null && lastCategory.getName().equalsIgnoreCase(query)) {
+					matchesLastCategory = true;
+				}
+			}
+			if (!matchesLastCategory) {
+				BreadcrumbResponse searchCrumb = new BreadcrumbResponse();
+				searchCrumb.setId(null);
+				searchCrumb.setName(query);
+				searchCrumb.setSlug(slugify(query));
+				breadcrumbs.add(searchCrumb);
+			}
 		}
 
 		return breadcrumbs;
 	}
 
+	private List<Category> resolveSearchCategoryHierarchy(List<Product> products, ProductFilterRequest filterRequest,
+			Map<Long, Category> categoryMap) {
+
+		if (filterRequest != null && filterRequest.getCategoryIds() != null
+				&& filterRequest.getCategoryIds().size() == 1) {
+			return getCategoryHierarchy(filterRequest.getCategoryIds().get(0), categoryMap);
+		}
+
+		if (products == null || products.isEmpty()) {
+			return new ArrayList<>();
+		}
+
+		Set<Long> uniqueCategoryIds = new LinkedHashSet<>();
+		for (Product product : products) {
+			if (product.getCategoryId() != null) {
+				uniqueCategoryIds.add(product.getCategoryId());
+			}
+		}
+
+		List<Category> commonHierarchy = null;
+		for (Long catId : uniqueCategoryIds) {
+			List<Category> currentHierarchy = getCategoryHierarchy(catId, categoryMap);
+			if (commonHierarchy == null) {
+				commonHierarchy = new ArrayList<>(currentHierarchy);
+			} else {
+				int maxIndex = Math.min(commonHierarchy.size(), currentHierarchy.size());
+				int matchCount = 0;
+				while (matchCount < maxIndex
+						&& commonHierarchy.get(matchCount).getId().equals(currentHierarchy.get(matchCount).getId())) {
+					matchCount++;
+				}
+				commonHierarchy = new ArrayList<>(commonHierarchy.subList(0, matchCount));
+			}
+			if (commonHierarchy.isEmpty()) {
+				break;
+			}
+		}
+
+		return commonHierarchy != null ? commonHierarchy : new ArrayList<>();
+	}
+
+	private List<Category> getCategoryHierarchy(Long categoryId, Map<Long, Category> categoryMap) {
+		List<Category> hierarchy = new ArrayList<>();
+		Category current = categoryMap.get(categoryId);
+
+		while (current != null) {
+			hierarchy.add(current);
+			if (current.getParentId() == null) {
+				break;
+			}
+			current = categoryMap.get(current.getParentId());
+		}
+
+		Collections.reverse(hierarchy);
+		return hierarchy;
+	}
+
 	private ProductResponse convertToProductResponse(Product product, List<String> selectedSizes, Double minPrice,
-			Double maxPrice, Long userId) {
+			Double maxPrice, boolean isLoggedIn, boolean isWishlisted, Map<Long, Category> categoryMap) {
 
 		ProductResponse response = new ProductResponse();
 		response.setProductId(product.getId());
 		response.setName(product.getName());
-		response.setProductUrl(buildProductUrl(product));
+		response.setProductUrl(buildProductUrl(product, categoryMap));
 		response.setAddedDate(product.getAddedDate());
 
 		if (product.getBrand() != null) {
@@ -410,12 +561,16 @@ public class ProductSearchService {
 		}
 		response.setImages(imageUrls);
 
-		// Variants
+		// Active Variants
 		if (product.getVariants() != null && !product.getVariants().isEmpty()) {
 			List<String> availableSizes = new ArrayList<>();
 			ProductVariant lowestVariant = null;
 
 			for (ProductVariant variant : product.getVariants()) {
+				if (!Boolean.TRUE.equals(variant.getActive())) {
+					continue;
+				}
+
 				String size = variant.getSize();
 				if (size != null && !availableSizes.contains(size)) {
 					if (selectedSizes == null || selectedSizes.isEmpty() || selectedSizes.contains(size)) {
@@ -457,78 +612,30 @@ public class ProductSearchService {
 			response.setDiscount(0.0);
 		}
 
-		// Reviews
+		// Approved Reviews
 		if (product.getReviews() != null && !product.getReviews().isEmpty()) {
 			long ratingSum = 0;
 			int approvedCount = 0;
-
 			for (ProductReview review : product.getReviews()) {
 				if (Boolean.TRUE.equals(review.getIsApproved()) && review.getRating() != null) {
 					ratingSum += review.getRating();
 					approvedCount++;
 				}
 			}
-
 			double averageRating = approvedCount > 0 ? (double) ratingSum / approvedCount : 0.0;
 			response.setRating(Math.round(averageRating * 100.0) / 100.0);
 			response.setCount(approvedCount);
 		}
 
-		// Wishlist
-		if (userId != null) {
-			boolean isWishlist = wishlistRepository.existsByUserIdAndProductId(userId, product.getId());
-			response.setIsWishlist(isWishlist);
+		if (isLoggedIn) {
+			response.setIsWishlist(isWishlisted);
 		}
 
 		response.setPopularityScore(null);
-
 		return response;
 	}
 
-	private void sortProducts(List<ProductResponse> list, String sortParam) {
-		if (sortParam == null || sortParam.isBlank()) {
-			return;
-		}
-
-		switch (sortParam.toLowerCase()) {
-		case "whats_new":
-			list.sort(Comparator.comparing(ProductResponse::getAddedDate,
-					Comparator.nullsLast(Comparator.reverseOrder())));
-			break;
-		case "price_asc":
-			list.sort(Comparator.comparing(ProductResponse::getOfferPrice,
-					Comparator.nullsLast(Comparator.naturalOrder())));
-			break;
-		case "price_desc":
-			list.sort(Comparator.comparing(ProductResponse::getOfferPrice,
-					Comparator.nullsLast(Comparator.reverseOrder())));
-			break;
-		case "discount":
-			list.sort(Comparator.comparing(ProductResponse::getDiscount,
-					Comparator.nullsLast(Comparator.reverseOrder())));
-			break;
-		case "rating":
-			list.sort(
-					Comparator.comparing(ProductResponse::getRating, Comparator.nullsLast(Comparator.reverseOrder())));
-			break;
-		case "popularity":
-			list.sort(Comparator.comparing(ProductResponse::getCount, Comparator.nullsLast(Comparator.reverseOrder())));
-			break;
-		default:
-			break;
-		}
-	}
-
-	private boolean hasActiveFilters(ProductFilterRequest req) {
-		return (req.getCategoryIds() != null && !req.getCategoryIds().isEmpty())
-				|| (req.getGender() != null && !req.getGender().isBlank())
-				|| (req.getBrands() != null && !req.getBrands().isEmpty())
-				|| (req.getColors() != null && !req.getColors().isEmpty())
-				|| (req.getSizes() != null && !req.getSizes().isEmpty()) || req.getMinPrice() != null
-				|| req.getMaxPrice() != null || (req.getDiscount() != null && req.getDiscount() > 0);
-	}
-
-	private String buildProductUrl(Product product) {
+	private String buildProductUrl(Product product, Map<Long, Category> categoryMap) {
 		List<String> pathSegments = new ArrayList<>();
 
 		String gender = product.getGender();
@@ -536,21 +643,8 @@ public class ProductSearchService {
 			pathSegments.add(slugify(gender));
 		}
 
-		Long categoryId = product.getCategoryId();
-		if (categoryId != null) {
-			List<Category> hierarchy = new ArrayList<>();
-			Category current = categoryRepository.findById(categoryId).orElse(null);
-
-			while (current != null) {
-				hierarchy.add(current);
-				if (current.getParentId() == null) {
-					break;
-				}
-				current = categoryRepository.findById(current.getParentId()).orElse(null);
-			}
-
-			Collections.reverse(hierarchy);
-
+		if (product.getCategoryId() != null) {
+			List<Category> hierarchy = getCategoryHierarchy(product.getCategoryId(), categoryMap);
 			for (Category category : hierarchy) {
 				String categoryName = category.getMenuName();
 				if (categoryName == null || categoryName.isBlank()) {
@@ -580,6 +674,15 @@ public class ProductSearchService {
 		return String.join("/", pathSegments);
 	}
 
+	private boolean hasActiveFilters(ProductFilterRequest req) {
+		return (req.getCategoryIds() != null && !req.getCategoryIds().isEmpty())
+				|| (req.getGender() != null && !req.getGender().isBlank())
+				|| (req.getBrands() != null && !req.getBrands().isEmpty())
+				|| (req.getColors() != null && !req.getColors().isEmpty())
+				|| (req.getSizes() != null && !req.getSizes().isEmpty()) || req.getMinPrice() != null
+				|| req.getMaxPrice() != null || (req.getDiscount() != null && req.getDiscount() > 0);
+	}
+
 	private String slugify(String value) {
 		if (value == null || value.isBlank()) {
 			return "";
@@ -590,7 +693,7 @@ public class ProductSearchService {
 	private ProductListingResponse buildEmptyResponse(String query) {
 		ProductMetadata metadata = new ProductMetadata();
 		metadata.setTotalItems(0L);
-		metadata.setBreadcrumb(buildSearchBreadcrumb(query));
+		metadata.setBreadcrumb(buildSearchBreadcrumb(query, new ArrayList<>(), null, new HashMap<>()));
 
 		ProcuctFilters filters = new ProcuctFilters();
 		filters.setGender(new ArrayList<>());
@@ -607,7 +710,6 @@ public class ProductSearchService {
 		response.setFilters(filters);
 		response.setData(new ArrayList<>());
 		response.setStatus(true);
-
 		return response;
 	}
 }

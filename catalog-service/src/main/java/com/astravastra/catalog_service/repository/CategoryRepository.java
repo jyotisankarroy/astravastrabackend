@@ -13,7 +13,7 @@ import com.astravastra.catalog_service.entity.Category;
 
 @Repository
 public interface CategoryRepository extends JpaRepository<Category, Long> {
-
+	
 	@Query(value = "select * from categories where department_id=:deptId", nativeQuery = true)
 	List<Category> findAllCategoriesByDeptId(@Param("deptId") Long deptId);
 
@@ -47,6 +47,6 @@ public interface CategoryRepository extends JpaRepository<Category, Long> {
 			+ "GROUP BY c.id, c.name ORDER BY popularity_score DESC LIMIT 12", nativeQuery = true)
 	List<Map<String, Object>> findTopCategories();
 
-	List<Category> findByNameContainingIgnoreCaseOrMenuNameContainingIgnoreCase(String token, String token2);
+	List<Category> findByNameContainingIgnoreCaseOrMenuNameContainingIgnoreCase(String name, String menuName);
 	
 }
