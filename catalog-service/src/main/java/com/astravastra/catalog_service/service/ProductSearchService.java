@@ -39,6 +39,7 @@ import com.astravastra.catalog_service.repository.GenderRepository;
 import com.astravastra.catalog_service.repository.ProductRepository;
 import com.astravastra.catalog_service.repository.UserRepository;
 import com.astravastra.catalog_service.repository.WishlistRepository;
+import com.astravastra.catalog_service.util.JwtUtil;
 
 @Service
 public class ProductSearchService {
@@ -48,35 +49,43 @@ public class ProductSearchService {
 	private final GenderRepository genderRepository;
 	private final UserRepository userRepository;
 	private final WishlistRepository wishlistRepository;
+	private final JwtUtil jwtUtil;
 
 	public ProductSearchService(ProductRepository productRepository, CategoryRepository categoryRepository,
-			GenderRepository genderRepository, UserRepository userRepository, WishlistRepository wishlistRepository) {
+			GenderRepository genderRepository, UserRepository userRepository, WishlistRepository wishlistRepository,
+			JwtUtil jwtUtil) {
 		this.productRepository = productRepository;
 		this.categoryRepository = categoryRepository;
 		this.genderRepository = genderRepository;
 		this.userRepository = userRepository;
 		this.wishlistRepository = wishlistRepository;
+		this.jwtUtil = jwtUtil;
 	}
 
 	@Transactional(readOnly = true)
-	public ProductListingResponse searchProducts(String query, ProductFilterRequest filterRequest, int offset,
-			int limit, String userEmail) {
+	public ProductListingResponse searchProducts(String query, int limit, int offset,
+			ProductFilterRequest filterRequest, String authHeader) {
 
 		if (filterRequest == null) {
 			filterRequest = new ProductFilterRequest();
 		}
 
-		int safeOffset = Math.max(offset, 0);
 		int safeLimit = limit > 0 ? limit : 20;
+		int safeOffset = Math.max(offset, 0);
 
 		if (query == null || query.isBlank()) {
 			return buildEmptyResponse("");
 		}
 
-		String trimmedQuery = query.trim();
-		List<String> tokens = Arrays.asList(trimmedQuery.split("\\s+"));
+		// Handle '+' in path variables (Spring decodes %20 in path segments, not '+')
+		String cleanedQuery = query.replace("+", " ").trim();
+		if (cleanedQuery.isEmpty()) {
+			return buildEmptyResponse("");
+		}
 
-		// 1. Resolve matching category IDs per search token
+		List<String> tokens = Arrays.asList(cleanedQuery.split("\\s+"));
+
+		// 1. Resolve matching category IDs for each search token
 		Map<String, List<Long>> tokenCategoryIdsMap = new HashMap<>();
 		for (String token : tokens) {
 			List<Category> matchedCategories = categoryRepository
@@ -88,13 +97,12 @@ public class ProductSearchService {
 			tokenCategoryIdsMap.put(token, catIds);
 		}
 
-		// 2. Fetch keyword-only matches (used to build sidebar filters with counts)
+		// 2. Fetch keyword-only matches to build sidebar filters
 		Specification<Product> keywordSpec = ProductSearchSpecification.buildSearchSpec(tokens, tokenCategoryIdsMap,
 				null);
 		List<Product> keywordMatchedProducts = productRepository.findAll(keywordSpec);
 
-		// 3. Fetch filtered products (reuse keyword matches if no sidebar filters are
-		// selected)
+		// 3. Fetch filtered products (reuse keyword matches when no filters are active)
 		List<Product> filteredProducts;
 		if (hasActiveFilters(filterRequest)) {
 			Specification<Product> filteredSpec = ProductSearchSpecification.buildSearchSpec(tokens,
@@ -104,15 +112,10 @@ public class ProductSearchService {
 			filteredProducts = keywordMatchedProducts;
 		}
 
-		// 4. Resolve user once before converting products (avoids querying user per
-		// product)
-		Long userId = null;
-		if (userEmail != null && !userEmail.isBlank()) {
-			Users user = userRepository.findUserByEmail(userEmail);
-			if (user != null) {
-				userId = user.getId();
-			}
-		}
+		// 4. Resolve logged-in user once from Authorization header
+//		Long userId = extractUserIdFromAuthHeader(authHeader);
+
+		Long userId = 0l;
 
 		// 5. Convert filtered products to ProductResponse
 		List<ProductResponse> allProductResponses = new ArrayList<>();
@@ -129,20 +132,22 @@ public class ProductSearchService {
 		}
 		sortProducts(allProductResponses, sort);
 
-		// 7. Apply offset & limit pagination
+		// 7. Apply limit & offset pagination
 		long totalItems = allProductResponses.size();
 		List<ProductResponse> pagedProducts = new ArrayList<>();
 		if (safeOffset < allProductResponses.size()) {
 			int toIndex = Math.min(safeOffset + safeLimit, allProductResponses.size());
-			pagedProducts = new ArrayList<>(allProductResponses.subList(safeOffset, toIndex));
+			for (int i = safeOffset; i < toIndex; i++) {
+				pagedProducts.add(allProductResponses.get(i));
+			}
 		}
 
 		// 8. Metadata
 		ProductMetadata metadata = new ProductMetadata();
 		metadata.setTotalItems(totalItems);
-		metadata.setBreadcrumb(buildSearchBreadcrumb(trimmedQuery));
+		metadata.setBreadcrumb(buildSearchBreadcrumb(cleanedQuery));
 
-		// 9. Filters (built from keywordMatchedProducts so unchecked options stay
+		// 9. Filters (built from keywordMatchedProducts so unchecked options remain
 		// visible)
 		ProcuctFilters filters = new ProcuctFilters();
 		filters.setGender(getGenderFilters(keywordMatchedProducts, filterRequest));
@@ -166,6 +171,29 @@ public class ProductSearchService {
 
 		return response;
 	}
+
+//	private Long extractUserIdFromAuthHeader(String authHeader) {
+//		if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+//			return null;
+//		}
+//		try {
+//			String token = authHeader.substring(7).trim();
+//			if (token.isEmpty()) {
+//				return null;
+//			}
+//			// Adjust method name to match your JWT utility (e.g. extractEmail /
+//			// extractUsername)
+//			String userEmail = jwtUtil.extractUsername(token);
+//			if (userEmail == null || userEmail.isBlank()) {
+//				return null;
+//			}
+//			Users user = userRepository.findUserByEmail(userEmail);
+//			return user != null ? user.getId() : null;
+//		} catch (Exception ex) {
+//			// Invalid or expired token should not block public product search
+//			return null;
+//		}
+//	}
 
 	private List<GenderFilter> getGenderFilters(List<Product> products, ProductFilterRequest filterRequest) {
 		Set<String> presentGenders = new HashSet<>();
@@ -351,7 +379,7 @@ public class ProductSearchService {
 			BreadcrumbResponse searchCrumb = new BreadcrumbResponse();
 			searchCrumb.setId(null);
 			searchCrumb.setName("Search: " + query);
-			searchCrumb.setSlug("/search?q=" + slugify(query));
+			searchCrumb.setSlug("/search/" + slugify(query));
 			breadcrumbs.add(searchCrumb);
 		}
 
@@ -410,7 +438,8 @@ public class ProductSearchService {
 
 			if (lowestVariant != null) {
 				double price = lowestVariant.getPrice();
-				double offerPrice = lowestVariant.getOfferPrice() != null ? lowestVariant.getOfferPrice() : price;
+				Double offerPriceVal = lowestVariant.getOfferPrice();
+				double offerPrice = offerPriceVal != null ? offerPriceVal : price;
 				double discount = price > 0 ? ((price - offerPrice) / price) * 100.0 : 0.0;
 
 				response.setPrice(price);
@@ -483,7 +512,6 @@ public class ProductSearchService {
 					Comparator.comparing(ProductResponse::getRating, Comparator.nullsLast(Comparator.reverseOrder())));
 			break;
 		case "popularity":
-			// Fallback to review count since popularityScore is not stored on Product
 			list.sort(Comparator.comparing(ProductResponse::getCount, Comparator.nullsLast(Comparator.reverseOrder())));
 			break;
 		default:

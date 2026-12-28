@@ -19,7 +19,7 @@ public class ProductController {
 	private JwtUtil jwtUtil;
 
 	private final ProductService productService;
-	
+
 	private final ProductSearchService productSearchService;
 
 	public ProductController(ProductService productService, ProductSearchService productSearchService) {
@@ -48,7 +48,7 @@ public class ProductController {
 	@GetMapping("/{productId}/details")
 	public ResponseEntity<ResponseDto> getProductDetails(@PathVariable Long productId,
 			@RequestHeader(value = "Authorization", required = false) String authHeader) {
-		
+
 		String userEmail = null;
 
 		if (authHeader != null && authHeader.startsWith("Bearer ")) {
@@ -60,34 +60,16 @@ public class ProductController {
 
 		return ResponseEntity.ok(response);
 	}
-	
-	// Initial search from header search bar:
-    // GET /api/v1/products/search?q=yellow+shirt&page=1&size=20&sort=recommended
-    @GetMapping("/search")
-    public ResponseEntity<ProductListingResponse> searchProducts(
-            @RequestParam(name = "q") String query,
-            @RequestParam(name = "limit", defaultValue = "1") int page,
-            @RequestParam(name = "offset", defaultValue = "20") int size,
-            @RequestParam(name = "sort", defaultValue = "recommended") String sort) {
 
-    	ProductListingResponse response = productSearchService.searchProducts(query, null, page, size, sort);
-    	
-        return ResponseEntity.ok(response);
-    }
+	@PostMapping("/search/{query}/limit/{limit}/offset/{offset}")
+	public ResponseEntity<ProductListingResponse> searchProducts(@PathVariable String query, @PathVariable int limit,
+			@PathVariable int offset, @RequestBody(required = false) ProductFilterRequest filterRequest,
+			@RequestHeader(value = "Authorization", required = false) String authHeader) {
 
-    // Filtered search when user selects sidebar filters on the search results page:
-    // POST /api/v1/products/search?q=shirt&page=1&size=20&sort=price_asc
-    @PostMapping("/search")
-    public ResponseEntity<ProductListingResponse> searchProducts(
-            @RequestParam(name = "q") String query,
-            @RequestParam(name = "page", defaultValue = "1") int page,
-            @RequestParam(name = "size", defaultValue = "20") int size,
-            @RequestParam(name = "sort", defaultValue = "recommended") String sort,
-            @RequestBody(required = false) ProductFilterRequest filterRequest) {
+		ProductListingResponse response = productSearchService.searchProducts(query, limit, offset, filterRequest,
+				authHeader);
 
-    	ProductListingResponse response = productSearchService.searchProducts(query, filterRequest, page, size, sort);
-    	
-        return ResponseEntity.ok(response);
-    }
+		return ResponseEntity.ok(response);
+	}
 
 }
