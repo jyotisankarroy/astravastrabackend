@@ -7,8 +7,10 @@ import org.springframework.web.bind.annotation.*;
 import com.astravastra.catalog_service.dto.ProductFilterRequest;
 import com.astravastra.catalog_service.dto.ProductListingResponse;
 import com.astravastra.catalog_service.dto.ResponseDto;
+import com.astravastra.catalog_service.dto.SearchSuggestionResponse;
 import com.astravastra.catalog_service.service.ProductSearchService;
 import com.astravastra.catalog_service.service.ProductService;
+import com.astravastra.catalog_service.service.SearchAutocompleteService;
 import com.astravastra.catalog_service.util.JwtUtil;
 
 @RestController
@@ -21,10 +23,13 @@ public class ProductController {
 	private final ProductService productService;
 
 	private final ProductSearchService productSearchService;
+	
+	private final SearchAutocompleteService searchAutocompleteService;
 
-	public ProductController(ProductService productService, ProductSearchService productSearchService) {
+	public ProductController(ProductService productService, ProductSearchService productSearchService, SearchAutocompleteService searchAutocompleteService) {
 		this.productService = productService;
 		this.productSearchService = productSearchService;
+		this.searchAutocompleteService = searchAutocompleteService;
 	}
 
 	@PostMapping("/filter/categoryid/{categoryId}/limit/{limit}/offset/{offset}")
@@ -78,5 +83,14 @@ public class ProductController {
 
 		return ResponseEntity.ok(response);
 	}
+	
+	@GetMapping("/search/suggestions/{query}/limit/{limit}")
+	public ResponseEntity<SearchSuggestionResponse> getSearchSuggestions(@PathVariable String query, @PathVariable int limit) {
+
+		SearchSuggestionResponse response = searchAutocompleteService.getSuggestions(query, limit);
+		
+		return ResponseEntity.ok(response);
+	}
+
 
 }

@@ -16,6 +16,10 @@ import jakarta.persistence.criteria.Predicate;
 import jakarta.persistence.criteria.Root;
 import jakarta.persistence.criteria.Subquery;
 
+
+import jakarta.persistence.criteria.CriteriaBuilder;
+import jakarta.persistence.criteria.Expression;
+
 public class ProductSearchSpecification {
 
 	public static Specification<Product> buildSearchSpec(List<String> tokens,
@@ -24,25 +28,29 @@ public class ProductSearchSpecification {
 		return (root, query, cb) -> {
 			List<Predicate> andPredicates = new ArrayList<>();
 
-			// ManyToOne join never multiplies rows
 			Join<Product, Brand> brandJoin = root.join("brand", JoinType.LEFT);
 
-			// Only return active child/sellable products (remove if your table does not use
-			// status/parentId this way)
 			andPredicates.add(cb.equal(cb.lower(root.get("status")), "active"));
 
-			// 1. Keyword Search
+			// 1. Word-start normalized keyword search
 			if (tokens != null && !tokens.isEmpty()) {
-				for (String token : tokens) {
-					String pattern = "%" + token.toLowerCase() + "%";
-					List<Predicate> tokenOrPredicates = new ArrayList<>();
+				Expression<String> normName = buildNormalizedPaddedExpression(cb, root.get("name"));
+				Expression<String> normCategoryName = buildNormalizedPaddedExpression(cb, root.get("categoryName"));
+				Expression<String> normGender = buildNormalizedPaddedExpression(cb, root.get("gender"));
+				Expression<String> normColour = buildNormalizedPaddedExpression(cb, root.get("colour"));
+				Expression<String> normBrandName = buildNormalizedPaddedExpression(cb, brandJoin.get("name"));
 
-					tokenOrPredicates.add(cb.like(cb.lower(root.get("name")), pattern));
-					tokenOrPredicates.add(cb.like(cb.lower(root.get("shortDescription")), pattern));
-					tokenOrPredicates.add(cb.like(cb.lower(root.get("categoryName")), pattern));
-					tokenOrPredicates.add(cb.like(cb.lower(root.get("gender")), pattern));
-					tokenOrPredicates.add(cb.like(cb.lower(root.get("colour")), pattern));
-					tokenOrPredicates.add(cb.like(cb.lower(brandJoin.get("name")), pattern));
+				for (String token : tokens) {
+					List<Predicate> tokenOrPredicates = new ArrayList<>();
+					List<String> patterns = SearchTextNormalizer.getSqlWordStartPatterns(token);
+
+					for (String pattern : patterns) {
+						tokenOrPredicates.add(cb.like(normName, pattern));
+						tokenOrPredicates.add(cb.like(normCategoryName, pattern));
+						tokenOrPredicates.add(cb.like(normGender, pattern));
+						tokenOrPredicates.add(cb.like(normColour, pattern));
+						tokenOrPredicates.add(cb.like(normBrandName, pattern));
+					}
 
 					List<Long> matchedCategoryIds = tokenCategoryIdsMap.get(token);
 					if (matchedCategoryIds != null && !matchedCategoryIds.isEmpty()) {
@@ -53,7 +61,7 @@ public class ProductSearchSpecification {
 				}
 			}
 
-			// 2. Product-level Sidebar Filters
+			// 2. Product-level sidebar filters
 			if (filters != null) {
 				if (filters.getCategoryIds() != null && !filters.getCategoryIds().isEmpty()) {
 					andPredicates.add(root.get("categoryId").in(filters.getCategoryIds()));
@@ -75,7 +83,7 @@ public class ProductSearchSpecification {
 					andPredicates.add(cb.greaterThanOrEqualTo(root.get("discountPercentage"), filters.getDiscount()));
 				}
 
-				// 3. Variant-level Filters via EXISTS (no row duplication, no DISTINCT needed)
+				// 3. Variant-level filters via EXISTS
 				boolean needsVariantFilter = (filters.getSizes() != null && !filters.getSizes().isEmpty())
 						|| filters.getMinPrice() != null || filters.getMaxPrice() != null;
 
@@ -100,12 +108,22 @@ public class ProductSearchSpecification {
 					}
 
 					variantSubquery.select(cb.literal(1L)).where(variantPredicates.toArray(new Predicate[0]));
-
 					andPredicates.add(cb.exists(variantSubquery));
 				}
 			}
 
 			return cb.and(andPredicates.toArray(new Predicate[0]));
 		};
+	}
+
+	/**
+	 * Produces: CONCAT(' ', REPLACE(REPLACE(LOWER(column), '-', ''), '''', ''), ' ')
+	 */
+	private static Expression<String> buildNormalizedPaddedExpression(CriteriaBuilder cb, Expression<String> column) {
+		Expression<String> lower = cb.lower(column);
+		Expression<String> noHyphen = cb.function("replace", String.class, lower, cb.literal("-"), cb.literal(""));
+		Expression<String> noApostrophe = cb.function("replace", String.class, noHyphen, cb.literal("'"),
+				cb.literal(""));
+		return cb.concat(cb.concat(" ", noApostrophe), " ");
 	}
 }
