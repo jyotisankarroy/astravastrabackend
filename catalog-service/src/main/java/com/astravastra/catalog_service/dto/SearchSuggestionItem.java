@@ -16,6 +16,7 @@ public class SearchSuggestionItem {
 	private String gender;
 	private String brand;
 	private String colour;
+	private String size;
 	private Double maxPrice;
 
 }

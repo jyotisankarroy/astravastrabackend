@@ -98,13 +98,15 @@ public class ProductSearchSpecification {
 					if (filters.getSizes() != null && !filters.getSizes().isEmpty()) {
 						variantPredicates.add(variantRoot.get("size").in(filters.getSizes()));
 					}
+					
+					Expression<Double> effectivePrice = cb.coalesce(variantRoot.get("offerPrice"), variantRoot.get("price"));
 
 					if (filters.getMinPrice() != null) {
-						variantPredicates.add(cb.greaterThanOrEqualTo(variantRoot.get("price"), filters.getMinPrice()));
+						variantPredicates.add(cb.greaterThanOrEqualTo(effectivePrice, filters.getMinPrice()));
 					}
 
 					if (filters.getMaxPrice() != null) {
-						variantPredicates.add(cb.lessThanOrEqualTo(variantRoot.get("price"), filters.getMaxPrice()));
+						variantPredicates.add(cb.lessThanOrEqualTo(effectivePrice, filters.getMaxPrice()));
 					}
 
 					variantSubquery.select(cb.literal(1L)).where(variantPredicates.toArray(new Predicate[0]));
